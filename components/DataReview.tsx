@@ -19,17 +19,11 @@ import {
 } from 'lucide-react';
 import { TransformedData, TransportRecord, calculateOutTime } from '../types';
 import { resolveFlightTimes } from '../services/geminiService';
-import { SpreadsheetMetadata } from '../services/googleSheetsService';
+import { SpreadsheetMetadata, findDataTab } from '../services/googleSheetsService';
 
 interface DataReviewProps {
   data: TransformedData;
-  onConfirmPush: (
-    sheetInput: string,
-    spreadsheetTitle: string,
-    sheetTabTitle: string,
-    sheetId: number,
-    writeMode: 'auto' | 'data_table' | 'update_tab' | 'append_block'
-  ) => void;
+  onConfirmPush: () => void;
   onBack: () => void;
   onUpdate: (data: TransformedData) => void;
   isSending: boolean;
@@ -41,8 +35,6 @@ interface DataReviewProps {
   sheetUrlInput: string;
   onSheetUrlChange: (val: string) => void;
   sheetMeta: SpreadsheetMetadata | null;
-  selectedSheetTab: string;
-  onSelectSheetTab: (tabTitle: string) => void;
   isLoadingSheetMeta: boolean;
   sheetMetaError: string | null;
   onLoadSheetMeta: () => void;
@@ -62,8 +54,6 @@ export const DataReview: React.FC<DataReviewProps> = ({
   sheetUrlInput,
   onSheetUrlChange,
   sheetMeta,
-  selectedSheetTab,
-  onSelectSheetTab,
   isLoadingSheetMeta,
   sheetMetaError,
   onLoadSheetMeta,
@@ -71,9 +61,6 @@ export const DataReview: React.FC<DataReviewProps> = ({
   const [isResolving, setIsResolving] = useState(false);
   const [resolvingRowKey, setResolvingRowKey] = useState<string | null>(null);
   const [resolveNotice, setResolveNotice] = useState<string | null>(null);
-  const [writeMode, setWriteMode] = useState<
-    'auto' | 'data_table' | 'update_tab' | 'append_block'
-  >('auto');
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
   const arrivals = data.arrivals || [];
@@ -335,17 +322,20 @@ export const DataReview: React.FC<DataReviewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const currentTabObj =
-    sheetMeta?.sheets.find((s) => s.title === selectedSheetTab) ||
-    sheetMeta?.sheets[0];
+  // Pushes always go to the DATA tab; the Daily tab is built from it by formulas.
+  const currentTabObj = sheetMeta ? findDataTab(sheetMeta.sheets) : undefined;
 
   const handleInitiatePush = () => {
     if (needsAuth) {
       onGoogleLogin();
       return;
     }
-    if (!sheetMeta || !currentTabObj) {
+    if (!sheetMeta) {
       onLoadSheetMeta();
+      return;
+    }
+    if (!currentTabObj) {
+      // No DATA tab: the reason is already shown next to the sheet URL.
       return;
     }
     setShowConfirmModal(true);
@@ -354,13 +344,7 @@ export const DataReview: React.FC<DataReviewProps> = ({
   const handleExecuteConfirmedPush = () => {
     if (!sheetMeta || !currentTabObj) return;
     setShowConfirmModal(false);
-    onConfirmPush(
-      sheetUrlInput,
-      sheetMeta.title,
-      currentTabObj.title,
-      currentTabObj.sheetId,
-      writeMode
-    );
+    onConfirmPush();
   };
 
   const renderTable = (
@@ -760,50 +744,15 @@ export const DataReview: React.FC<DataReviewProps> = ({
                   Document:{' '}
                   <strong className="text-white">{sheetMeta.title}</strong>
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-slate-400">Tab:</span>
-                  <select
-                    value={selectedSheetTab}
-                    onChange={(e) => onSelectSheetTab(e.target.value)}
-                    className="px-2 py-1 bg-navy-950 text-emerald-300 font-semibold rounded-lg border border-emerald-500/30 focus:outline-none focus:border-emerald-400 text-xs"
+                {currentTabObj && (
+                  <span
+                    className="text-slate-400"
+                    title="Rows are added to the DATA tab; the Daily tab fills itself from DATA."
                   >
-                    {sheetMeta.sheets.map((s) => (
-                      <option key={s.sheetId} value={s.title}>
-                        {s.title}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-slate-400">Mode:</span>
-                  <select
-                    value={writeMode}
-                    onChange={(e) =>
-                      setWriteMode(
-                        e.target.value as
-                          | 'auto'
-                          | 'data_table'
-                          | 'update_tab'
-                          | 'append_block'
-                      )
-                    }
-                    className="px-2 py-1 bg-navy-950 text-slate-200 rounded-lg border border-white/15 focus:outline-none focus:border-cyan-400 text-xs"
-                  >
-                    <option value="auto">
-                      Auto (DATA Tab Columns A–K / Daily Template)
-                    </option>
-                    <option value="data_table">
-                      DATA Tab Rows (Cols A–K incl. Out Timing)
-                    </option>
-                    <option value="update_tab">
-                      Update Visual Template (استلام / مغادرة / SUBVENUE)
-                    </option>
-                    <option value="append_block">
-                      Append Visual Block at Bottom
-                    </option>
-                  </select>
-                </div>
+                    Writes to tab:{' '}
+                    <strong className="text-emerald-300">{currentTabObj.title}</strong>
+                  </span>
+                )}
               </div>
             )}
 
