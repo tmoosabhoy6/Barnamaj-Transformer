@@ -1,6 +1,6 @@
 {
   "name": "Karbala Barnamaj Transformer",
-  "description": "A stunning, AI-powered tool to transform raw ERP data into structured logic for the Karbala Daily Barnamaj system.",
+  "description": "A fast, AI-powered operations tool to transform raw ERP data into structured flight and transfer schedules for the Karbala Daily Barnamaj system.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

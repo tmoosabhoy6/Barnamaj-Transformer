@@ -1,56 +1,92 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { CheckCircle2, ArrowRight, CalendarCheck } from 'lucide-react';
+import {
+  CheckCircle2,
+  ArrowRight,
+  CalendarCheck,
+  FileSpreadsheet,
+  ExternalLink,
+} from 'lucide-react';
+import { SyncResult } from '../services/googleSheetsService';
 
 interface SuccessScreenProps {
   date: string;
+  syncResult: SyncResult | null;
   onReset: () => void;
 }
 
-export const SuccessScreen: React.FC<SuccessScreenProps> = ({ date, onReset }) => {
+export const SuccessScreen: React.FC<SuccessScreenProps> = ({
+  date,
+  syncResult,
+  onReset,
+}) => {
   return (
-    <motion.div 
-      initial={{ scale: 0.9, opacity: 0 }}
+    <motion.div
+      initial={{ scale: 0.95, opacity: 0 }}
       animate={{ scale: 1, opacity: 1 }}
-      exit={{ scale: 1.1, opacity: 0 }}
-      className="flex flex-col items-center justify-center py-24 px-4 text-center"
+      exit={{ scale: 1.05, opacity: 0 }}
+      className="flex flex-col items-center justify-center py-16 px-4 text-center"
     >
-      <div className="relative mb-10">
-        <div className="absolute inset-0 bg-emerald-500 rounded-full blur-[60px] opacity-20 animate-pulse"></div>
-        <motion.div 
-          initial={{ rotate: -180, scale: 0 }}
-          animate={{ rotate: 0, scale: 1 }}
-          transition={{ type: "spring", stiffness: 200, damping: 15, delay: 0.2 }}
-          className="relative bg-navy-800 p-8 rounded-full shadow-[0_0_50px_rgba(16,185,129,0.2)] ring-1 ring-white/10"
-        >
-          <CheckCircle2 size={80} className="text-emerald-400 drop-shadow-[0_0_10px_rgba(52,211,153,0.5)]" />
-        </motion.div>
-      </div>
-      
-      <motion.div
-        initial={{ opacity: 0, y: 20 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.4 }}
-      >
-        <h2 className="text-5xl font-bold text-white mb-6 tracking-tight drop-shadow-lg">Data Sync Complete</h2>
-        
-        <div className="bg-navy-800/60 backdrop-blur-md border border-white/10 p-6 rounded-2xl shadow-xl max-w-lg mx-auto mb-10 transform hover:scale-105 transition-transform duration-300">
-           <div className="flex items-center justify-center gap-3 text-slate-400 mb-2">
-             <CalendarCheck size={18} />
-             <span className="uppercase text-xs font-bold tracking-widest">Processing Date</span>
-           </div>
-           <p className="text-3xl font-bold text-emerald-400">{date}</p>
-           <p className="text-slate-400 mt-2 text-sm font-medium">Successfully pushed to Karbala Daily Barnamaj</p>
+      <div className="relative mb-8">
+        <div className="absolute inset-0 bg-emerald-500 rounded-full blur-[50px] opacity-20 animate-pulse"></div>
+        <div className="relative bg-navy-800 p-7 rounded-full shadow-[0_0_50px_rgba(16,185,129,0.2)] ring-1 ring-white/10">
+          <CheckCircle2
+            size={72}
+            className="text-emerald-400 drop-shadow-[0_0_10px_rgba(52,211,153,0.5)]"
+          />
         </div>
+      </div>
 
-        <button 
-          onClick={onReset}
-          className="group relative inline-flex items-center gap-3 px-10 py-4 bg-white text-navy-900 rounded-2xl font-bold text-lg overflow-hidden transition-all hover:bg-cyan-50 hover:shadow-[0_0_30px_rgba(255,255,255,0.2)] hover:-translate-y-1"
-        >
-          <span>Process Next Day</span>
-          <ArrowRight size={20} className="group-hover:translate-x-1 transition-transform" />
-        </button>
-      </motion.div>
+      <h2 className="text-4xl md:text-5xl font-bold text-white mb-5 tracking-tight">
+        Google Sheet Updated
+      </h2>
+
+      <div className="bg-navy-900/90 border border-white/10 p-6 rounded-2xl shadow-xl max-w-lg w-full mx-auto mb-8 space-y-4">
+        <div className="flex items-center justify-center gap-2.5 text-slate-400">
+          <CalendarCheck size={18} className="text-emerald-400" />
+          <span className="uppercase text-xs font-bold tracking-widest">
+            Processing Date
+          </span>
+        </div>
+        <p className="text-3xl font-mono font-bold text-emerald-400">{date}</p>
+        <p className="text-slate-300 text-sm font-medium">
+          Success. {date}&apos;s data has been pushed to the{' '}
+          <strong className="text-white">
+            {syncResult?.spreadsheetTitle || 'Karbala Daily Barnamaj'}
+          </strong>{' '}
+          Google Sheet.
+        </p>
+
+        {syncResult && (
+          <div className="pt-3 border-t border-white/10 flex flex-col items-center gap-2 text-xs text-slate-400 font-mono">
+            <div>
+              Tab: <span className="text-emerald-300">{syncResult.sheetTabTitle}</span> ·
+              Range: <span className="text-cyan-300">{syncResult.updatedRange}</span>
+            </div>
+            <a
+              href={syncResult.spreadsheetUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 font-sans font-semibold transition-colors"
+            >
+              <FileSpreadsheet size={15} />
+              <span>Open Google Sheet</span>
+              <ExternalLink size={13} />
+            </a>
+          </div>
+        )}
+      </div>
+
+      <button
+        onClick={onReset}
+        className="group relative inline-flex items-center gap-3 px-9 py-3.5 bg-white text-navy-950 rounded-xl font-bold text-base transition-all hover:bg-cyan-50 shadow-lg"
+      >
+        <span>Process Next Day</span>
+        <ArrowRight
+          size={18}
+          className="group-hover:translate-x-1 transition-transform"
+        />
+      </button>
     </motion.div>
   );
 };

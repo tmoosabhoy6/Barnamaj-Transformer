@@ -1,14 +1,22 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Background } from './components/Background';
 import { DataInput } from './components/DataInput';
 import { DataReview } from './components/DataReview';
 import { SuccessScreen } from './components/SuccessScreen';
 import { processERPData } from './services/geminiService';
+import {
+  initAuth,
+  googleSignIn,
+  logout,
+  fetchSpreadsheetMetadata,
+  pushBarnamajToSheet,
+  SpreadsheetMetadata,
+  SyncResult,
+} from './services/googleSheetsService';
 import { AppState, TransformedData } from './types';
-import { AlertCircle } from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { AlertCircle, X } from 'lucide-react';
 
-const WEBHOOK_URL = "https://n8n.srv1180208.hstgr.cloud/webhook/318d39e3-d69e-4f5a-99e9-a0fb68b06499";
+const SAVED_SHEET_URL_KEY = 'karbala_barnamaj_sheet_url';
 
 const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(AppState.IDLE);
@@ -16,54 +24,180 @@ const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [cachedInput, setCachedInput] = useState<string>('');
 
+  // Google Sheets OAuth & Metadata state
+  const [needsAuth, setNeedsAuth] = useState<boolean>(true);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
+
+  const [sheetUrlInput, setSheetUrlInput] = useState<string>(() => {
+    try {
+      return localStorage.getItem(SAVED_SHEET_URL_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [sheetMeta, setSheetMeta] = useState<SpreadsheetMetadata | null>(null);
+  const [selectedSheetTab, setSelectedSheetTab] = useState<string>('');
+  const [isLoadingSheetMeta, setIsLoadingSheetMeta] = useState<boolean>(false);
+  const [sheetMetaError, setSheetMetaError] = useState<string | null>(null);
+  const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (user) => {
+        setNeedsAuth(false);
+        setUserEmail(user.email || user.displayName || 'Connected');
+      },
+      () => {
+        setNeedsAuth(true);
+        setUserEmail(null);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const handleSheetUrlChange = (val: string) => {
+    setSheetUrlInput(val);
+    setSheetMetaError(null);
+    try {
+      localStorage.setItem(SAVED_SHEET_URL_KEY, val);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleLoadSheetMeta = async (urlOverride?: string) => {
+    const targetUrl = (urlOverride ?? sheetUrlInput).trim();
+    if (!targetUrl) {
+      setSheetMetaError('Please paste your Karbala Daily Barnamaj Google Sheet URL first.');
+      return;
+    }
+
+    setIsLoadingSheetMeta(true);
+    setSheetMetaError(null);
+    try {
+      const meta = await fetchSpreadsheetMetadata(targetUrl);
+      setSheetMeta(meta);
+      if (meta.sheets.length > 0) {
+        const stillExists = meta.sheets.some((s) => s.title === selectedSheetTab);
+        if (!stillExists) {
+          const dataTab = meta.sheets.find(
+            (s) => s.title.trim().toUpperCase() === 'DATA'
+          );
+          setSelectedSheetTab(dataTab ? dataTab.title : meta.sheets[0].title);
+        }
+      }
+    } catch (err: any) {
+      if (err?.message === 'AUTH_REQUIRED') {
+        setNeedsAuth(true);
+      } else {
+        setSheetMetaError(err?.message || 'Failed to load spreadsheet tabs.');
+      }
+    } finally {
+      setIsLoadingSheetMeta(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!needsAuth && sheetUrlInput.trim() && !sheetMeta && !isLoadingSheetMeta) {
+      handleLoadSheetMeta(sheetUrlInput);
+    }
+  }, [needsAuth]);
+
+  const handleGoogleLogin = async () => {
+    setIsLoggingIn(true);
+    setError(null);
+    setSheetMetaError(null);
+    try {
+      const res = await googleSignIn();
+      if (res) {
+        setNeedsAuth(false);
+        setUserEmail(res.user.email || res.user.displayName || 'Connected');
+        if (sheetUrlInput.trim()) {
+          await handleLoadSheetMeta(sheetUrlInput);
+        }
+      }
+    } catch (err: any) {
+      console.error('Google login failed:', err);
+      setError('Google Sign-In was cancelled or failed. Please try again.');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleGoogleLogout = async () => {
+    await logout();
+    setNeedsAuth(true);
+    setUserEmail(null);
+    setSheetMeta(null);
+  };
+
   const handleProcessData = async (rawData: string) => {
-    setCachedInput(rawData); // Cache the input
+    setCachedInput(rawData);
     setAppState(AppState.PROCESSING);
     setError(null);
     try {
       const result = await processERPData(rawData);
-      
-      // Deduplicate group names (tourId) to prevent "Maimoon/Maimoon"
-      const dedupe = (list: any[]) => list.map(item => ({
-        ...item,
-        tourId: item.tourId 
-          ? Array.from(new Set(item.tourId.split('/').map((s: string) => s.trim()))).join('/')
-          : item.tourId
-      }));
 
-      result.arrivals = dedupe(result.arrivals);
-      result.departures = dedupe(result.departures);
+      const dedupe = (list: any[]) =>
+        list.map((item) => ({
+          ...item,
+          tourId: item.tourId
+            ? Array.from(
+                new Set(item.tourId.split('/').map((s: string) => s.trim()))
+              ).join('/')
+            : item.tourId,
+        }));
+
+      result.arrivals = dedupe(result.arrivals || []);
+      result.departures = dedupe(result.departures || []);
 
       setTransformedData(result);
       setAppState(AppState.REVIEW);
     } catch (err: any) {
       console.error(err);
-      setError("Failed to process data. Please ensure the input format is correct and try again.");
+      setError(
+        err?.message ||
+          'Failed to process data. Please ensure the input format is correct and try again.'
+      );
       setAppState(AppState.IDLE);
     }
   };
 
-  const handleConfirmSend = async () => {
+  const handleConfirmPushToSheet = async (
+    sheetInput: string,
+    spreadsheetTitle: string,
+    sheetTabTitle: string,
+    sheetId: number,
+    writeMode: 'auto' | 'data_table' | 'update_tab' | 'append_block'
+  ) => {
     if (!transformedData) return;
-    
-    setError(null); 
+
+    setError(null);
     setAppState(AppState.SENDING);
     try {
-      const response = await fetch(WEBHOOK_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(transformedData)
-      });
-      
-      if (!response.ok) {
-        throw new Error(`Webhook failed: ${response.status} ${response.statusText}`);
-      }
-
+      const result = await pushBarnamajToSheet(
+        sheetInput,
+        spreadsheetTitle,
+        sheetTabTitle,
+        sheetId,
+        transformedData,
+        writeMode
+      );
+      setSyncResult(result);
       setAppState(AppState.SUCCESS);
-    } catch (err) {
-      console.error(err);
-      setError("Failed to send data to the webhook. Please try again.");
-      setAppState(AppState.REVIEW); 
+    } catch (err: any) {
+      console.error('Error pushing to Google Sheet:', err);
+      if (err?.message === 'AUTH_REQUIRED') {
+        setNeedsAuth(true);
+        setError('Your Google session expired. Please sign in with Google again.');
+      } else {
+        setError(
+          err?.message ||
+            'Failed to push data to the Karbala Daily Barnamaj Google Sheet.'
+        );
+      }
+      setAppState(AppState.REVIEW);
     }
   };
 
@@ -71,91 +205,107 @@ const App: React.FC = () => {
     setAppState(AppState.IDLE);
     setTransformedData(null);
     setError(null);
-    setCachedInput(''); // Clear cache on full reset (success flow)
+    setCachedInput('');
+    setSyncResult(null);
   };
 
   const handleBackToInput = () => {
     setAppState(AppState.IDLE);
     setError(null);
-    // Do not clear cachedInput here
   };
 
-  // Dynamic padding based on state to maximize screen real estate in Review mode
-  const mainPadding = appState === AppState.REVIEW ? "px-4" : "px-4 container mx-auto";
+  const isReview = appState === AppState.REVIEW || appState === AppState.SENDING;
 
   return (
-    <div className="relative h-screen w-full text-slate-200 font-sans selection:bg-cyan-500/30 selection:text-cyan-100 overflow-hidden flex flex-col">
+    <div className="relative min-h-screen lg:h-screen w-full text-slate-200 font-sans selection:bg-cyan-500/30 selection:text-cyan-100 lg:overflow-hidden flex flex-col">
       <Background />
-      
-      <header className={`relative text-center z-10 transition-all duration-500 ${appState === AppState.REVIEW ? 'pt-6 pb-2 shrink-0' : 'pt-12 pb-8'}`}>
-        <motion.div 
-          initial={{ opacity: 0, y: -20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
-          className="mb-1"
-        >
-          <h1 className={`font-arabic font-bold text-white drop-shadow-[0_0_15px_rgba(255,255,255,0.3)] tracking-wide transition-all duration-500 ${appState === AppState.REVIEW ? 'text-4xl' : 'text-6xl md:text-8xl'}`}>
+
+      <header
+        className={`relative text-center z-10 shrink-0 transition-all duration-200 ${
+          isReview ? 'pt-2.5 pb-1.5' : 'pt-8 pb-6'
+        }`}
+      >
+        <div className="flex flex-col items-center justify-center">
+          <h1
+            className={`font-arabic font-bold text-white tracking-wide ${
+              isReview ? 'text-2xl md:text-3xl' : 'text-5xl md:text-6xl'
+            }`}
+          >
             كربلاء المعلى
           </h1>
-        </motion.div>
-        <motion.p 
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ delay: 0.4, duration: 0.8 }}
-          className={`font-medium tracking-[0.2em] uppercase bg-gradient-to-r from-blue-200 to-cyan-200 bg-clip-text text-transparent transition-all duration-500 mt-4 ${appState === AppState.REVIEW ? 'text-base' : 'text-xl md:text-2xl'}`}
-        >
-          Barnamaj Transformer
-        </motion.p>
+          <p
+            className={`font-semibold tracking-[0.2em] uppercase text-cyan-300/90 ${
+              isReview ? 'text-[10px] mt-0.5' : 'text-sm md:text-base mt-2'
+            }`}
+          >
+            Barnamaj Transformer
+          </p>
+        </div>
       </header>
 
-      <main className={`flex-1 relative z-10 flex flex-col min-h-0 ${mainPadding} pb-4`}>
-        <AnimatePresence>
-          {error && (
-            <motion.div 
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              className="max-w-md mx-auto mb-4 overflow-hidden shrink-0 w-full"
-            >
-              <div className="p-4 bg-red-900/50 backdrop-blur-sm text-red-200 rounded-2xl border border-red-500/30 shadow-lg flex items-start gap-3">
-                <AlertCircle className="shrink-0 mt-0.5" size={20} />
-                <p className="text-sm font-medium">{error}</p>
+      <main
+        className={`flex-1 relative z-10 flex flex-col min-h-0 w-full ${
+          isReview ? 'px-3 md:px-5 pb-3' : 'px-4 container mx-auto pb-8'
+        }`}
+      >
+        {error && (
+          <div className="max-w-2xl mx-auto mb-2.5 shrink-0 w-full">
+            <div className="px-4 py-2.5 bg-rose-950/90 text-rose-200 rounded-xl border border-rose-500/40 shadow-lg flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="shrink-0 text-rose-400" size={18} />
+                <p className="text-xs md:text-sm font-medium">{error}</p>
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        <AnimatePresence mode="wait">
-          {(appState === AppState.IDLE || appState === AppState.PROCESSING) && (
-            <div className="flex-1 flex items-center justify-center">
-              <DataInput 
-                key="input"
-                initialValue={cachedInput}
-                onProcess={handleProcessData} 
-                isProcessing={appState === AppState.PROCESSING} 
-              />
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-300 hover:text-white p-1"
+              >
+                <X size={16} />
+              </button>
             </div>
-          )}
+          </div>
+        )}
 
-          {((appState === AppState.REVIEW || appState === AppState.SENDING) && transformedData) && (
-            <DataReview 
-              key="review"
-              data={transformedData} 
-              onConfirm={handleConfirmSend} 
-              onBack={handleBackToInput}
-              onUpdate={setTransformedData}
-              isSending={appState === AppState.SENDING}
+        {(appState === AppState.IDLE || appState === AppState.PROCESSING) && (
+          <div className="flex-1 flex items-center justify-center">
+            <DataInput
+              initialValue={cachedInput}
+              onProcess={handleProcessData}
+              isProcessing={appState === AppState.PROCESSING}
             />
-          )}
+          </div>
+        )}
 
-          {(appState === AppState.SUCCESS && transformedData) && (
-            <SuccessScreen 
-              key="success"
-              date={transformedData.processingDate} 
-              onReset={resetApp} 
-            />
-          )}
-        </AnimatePresence>
+        {isReview && transformedData && (
+          <DataReview
+            data={transformedData}
+            onConfirmPush={handleConfirmPushToSheet}
+            onBack={handleBackToInput}
+            onUpdate={setTransformedData}
+            isSending={appState === AppState.SENDING}
+            needsAuth={needsAuth}
+            userEmail={userEmail}
+            isLoggingIn={isLoggingIn}
+            onGoogleLogin={handleGoogleLogin}
+            onGoogleLogout={handleGoogleLogout}
+            sheetUrlInput={sheetUrlInput}
+            onSheetUrlChange={handleSheetUrlChange}
+            sheetMeta={sheetMeta}
+            selectedSheetTab={selectedSheetTab}
+            onSelectSheetTab={setSelectedSheetTab}
+            isLoadingSheetMeta={isLoadingSheetMeta}
+            sheetMetaError={sheetMetaError}
+            onLoadSheetMeta={() => handleLoadSheetMeta()}
+          />
+        )}
+
+        {appState === AppState.SUCCESS && transformedData && (
+          <SuccessScreen
+            date={transformedData.processingDate}
+            syncResult={syncResult}
+            onReset={resetApp}
+          />
+        )}
       </main>
     </div>
   );

@@ -2,13 +2,15 @@ import React from 'react';
 
 export const Background: React.FC = () => {
   return (
-    <div className="fixed inset-0 -z-10 overflow-hidden bg-navy-900">
-      <div className="absolute top-0 -left-4 w-96 h-96 bg-blue-900 rounded-full mix-blend-screen filter blur-[80px] opacity-20 animate-blob"></div>
-      <div className="absolute top-0 -right-4 w-96 h-96 bg-cyan-900 rounded-full mix-blend-screen filter blur-[80px] opacity-20 animate-blob animation-delay-2000"></div>
-      <div className="absolute -bottom-8 left-20 w-96 h-96 bg-indigo-900 rounded-full mix-blend-screen filter blur-[80px] opacity-20 animate-blob animation-delay-4000"></div>
-      
-      {/* Overlay to create depth */}
-      <div className="absolute inset-0 bg-gradient-to-b from-transparent via-navy-900/50 to-navy-900/80"></div>
-    </div>
+    <div
+      className="fixed inset-0 -z-10 bg-navy-950 pointer-events-none"
+      style={{
+        backgroundImage: `
+          radial-gradient(circle at 15% 15%, rgba(14, 165, 233, 0.08) 0%, transparent 45%),
+          radial-gradient(circle at 85% 20%, rgba(56, 189, 248, 0.06) 0%, transparent 45%),
+          radial-gradient(circle at 50% 90%, rgba(99, 102, 241, 0.07) 0%, transparent 50%)
+        `,
+      }}
+    />
   );
 };
