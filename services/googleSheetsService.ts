@@ -145,673 +145,276 @@ export const fetchSpreadsheetMetadata = async (
 
 export interface SyncResult {
   updatedRange: string;
-  mode: 'data_table_append' | 'updated_existing' | 'appended_block';
+  mode: 'data_table_append';
   spreadsheetUrl: string;
   spreadsheetTitle: string;
   sheetTabTitle: string;
   rowsWritten: number;
 }
 
+/** Name of the flat database tab that the Daily tab's formulas read from. */
+export const DATA_TAB_TITLE = 'DATA';
+
+/** Finds the DATA tab in a spreadsheet's tab list (case/whitespace-insensitive). */
+export const findDataTab = (
+  sheets: SheetTabInfo[]
+): SheetTabInfo | undefined =>
+  sheets.find((s) => s.title.trim().toUpperCase() === DATA_TAB_TITLE);
+
 /**
- * Inspects existing rows in the DATA tab to match any existing n8n conventions
- * for Type ("Arrival" / "Departure" / "Subvenue") and Subvenue Group_Name / Route fields.
+ * Thrown when the DATA tab already holds rows for the date being pushed.
+ * Pushing again would duplicate them (and double the subvenue totals on Daily).
  */
-function detectDataTabConventions(rows: string[][]) {
-  let arrivalType = 'Arrival';
-  let departureType = 'Departure';
-  let subvenueK2NTemplate = {
-    type: 'Subvenue',
-    groupName: 'Karbala to Najaf',
-    route: 'Karbala to Najaf',
-  };
-  let subvenueN2KTemplate = {
-    type: 'Subvenue',
-    groupName: 'Najaf to Karbala',
-    route: 'Najaf to Karbala',
-  };
-
-  for (let i = rows.length - 1; i >= 1; i--) {
-    const r = rows[i] || [];
-    const colB = (r[1] || '').trim();
-    const colC = (r[2] || '').trim();
-    const colE = (r[4] || '').trim();
-    if (!colB && !colC && !colE) continue;
-
-    if (/^arrivals?$/i.test(colB)) {
-      arrivalType = colB;
-    } else if (/^departures?$/i.test(colB)) {
-      departureType = colB;
-    } else if (
-      /subvenue/i.test(colB) ||
-      /karbala.*najaf/i.test(colB) ||
-      /karbala.*najaf/i.test(colC) ||
-      /karbala.*najaf/i.test(colE)
-    ) {
-      const combined = `${colB} ${colC} ${colE}`;
-      if (/karbala\s*(to|-|->)\s*najaf/i.test(combined)) {
-        subvenueK2NTemplate = {
-          type: colB || 'Subvenue',
-          groupName: colC,
-          route: colE,
-        };
-      } else if (/najaf\s*(to|-|->)\s*karbala/i.test(combined)) {
-        subvenueN2KTemplate = {
-          type: colB || 'Subvenue',
-          groupName: colC,
-          route: colE,
-        };
-      }
-    }
+export class DuplicateDateError extends Error {
+  readonly existingRows: number;
+  readonly date: string;
+  constructor(date: string, existingRows: number) {
+    super(
+      `The DATA tab already has ${existingRows} row${
+        existingRows === 1 ? '' : 's'
+      } for ${date}.`
+    );
+    this.name = 'DuplicateDateError';
+    this.date = date;
+    this.existingRows = existingRows;
   }
-
-  return {
-    arrivalType,
-    departureType,
-    subvenueK2NTemplate,
-    subvenueN2KTemplate,
-  };
 }
 
 /**
- * Pushes the transformed Karbala Daily Barnamaj data to the selected Google Sheet tab.
+ * Normalises the processing date to the "dd-mm-yyyy" text format used in DATA
+ * column A, which the Daily tab's formulas match against exactly.
+ * Accepts dd-mm-yyyy, d/m/yyyy, dd.mm.yyyy and yyyy-mm-dd.
+ */
+export const normalizeProcessingDate = (raw: string): string => {
+  const trimmed = (raw || '').trim();
+  let day: number, month: number, year: number;
+
+  const iso = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  const dmy = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (iso) {
+    [year, month, day] = [Number(iso[1]), Number(iso[2]), Number(iso[3])];
+  } else if (dmy) {
+    [day, month, year] = [Number(dmy[1]), Number(dmy[2]), Number(dmy[3])];
+  } else {
+    throw new Error(
+      `"${trimmed || '(empty)'}" is not a valid date. Set the date to dd-mm-yyyy (e.g. 01-12-2026) before pushing.`
+    );
+  }
+
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    throw new Error(
+      `"${trimmed}" is not a real calendar date. Set the date to dd-mm-yyyy (e.g. 01-12-2026) before pushing.`
+    );
+  }
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(day)}-${pad(month)}-${year}`;
+};
+
+/** Turns a DATA column A cell (text or a stray serial date) into dd-mm-yyyy for comparison. */
+const dataCellToDateKey = (cell: unknown): string => {
+  if (typeof cell === 'number') {
+    // Google Sheets serial date (days since 1899-12-30)
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(cell) * 86400000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getUTCDate())}-${pad(d.getUTCMonth() + 1)}-${d.getUTCFullYear()}`;
+  }
+  const text = String(cell ?? '').trim();
+  try {
+    return normalizeProcessingDate(text);
+  } catch {
+    return text;
+  }
+};
+
+const authHeaders = (token: string) => ({
+  Authorization: `Bearer ${token}`,
+  'Content-Type': 'application/json',
+});
+
+const sheetsApiError = async (res: Response, fallback: string) => {
+  if (res.status === 401) {
+    cachedAccessToken = null;
+    return new Error('AUTH_REQUIRED');
+  }
+  const err = await res.json().catch(() => ({}));
+  if (res.status === 403) {
+    return new Error(
+      err?.error?.message ||
+        'Permission denied. Your Google account needs editor access to this spreadsheet.'
+    );
+  }
+  return new Error(err?.error?.message || fallback);
+};
+
+/**
+ * Pushes the transformed Karbala Daily Barnamaj data to the DATA tab.
  *
- * 1. Primary Mode — "DATA" Tab (Flat Database Table):
- *    Matches the exact 11-column schema in KARBALA DAILY BARNAMAJ -> DATA:
- *      Col A: Processing_Date
- *      Col B: Type (Arrival / Departure / Subvenue)
- *      Col C: Group_Name (tourId)
- *      Col D: Pax
- *      Col E: Route (BA / NA / Subvenue direction)
- *      Col F: Flight
- *      Col G: Time
- *      Col H: Vehicle
- *      Col I: Tags
- *      Col J: Tour_IDs (tourCodes)
- *      Col K: Out Timing (Calculated ONLY for Departures: -7h for BA, -6h for NA)
- *    Finds the first empty row right after the last populated row and writes
- *    all Arrival, Departure, and Subvenue records directly into Columns A–K.
+ * The DATA tab is a flat table (columns A–K):
+ *   A Processing_Date (text dd-mm-yyyy) | B Type | C Group_Name | D Pax | E Route
+ *   F Flight | G Time | H Vehicle | I Tags | J Tour_IDs | K Out Timing (departures only)
  *
- * 2. Secondary Mode — "Daily" / "Template" Tab:
- *    If the user selects a visual Barnamaj tab containing "استلام", "مغادرة", and "SUBVENUE",
- *    it updates those sections directly.
+ * The Daily tab is built entirely from formulas that FILTER/SUM the DATA tab by
+ * date, so this function only ever appends rows to DATA and never writes to the
+ * Daily tab (writing there would overwrite those formulas).
+ *
+ * Values are sent with valueInputOption=RAW so dates and times stay as text,
+ * exactly like the existing rows; USER_ENTERED would let Sheets reinterpret
+ * "01-12-2026" as 12 January in a US-locale spreadsheet.
  */
 export const pushBarnamajToSheet = async (
   rawSpreadsheetInput: string,
   spreadsheetTitle: string,
-  sheetTitle: string,
-  sheetId: number,
+  dataTab: SheetTabInfo,
   data: TransformedData,
-  writeMode: 'auto' | 'data_table' | 'update_tab' | 'append_block' = 'auto'
+  options: { allowDuplicateDate?: boolean } = {}
 ): Promise<SyncResult> => {
   const token = await getAccessToken();
   if (!token) {
     throw new Error('AUTH_REQUIRED');
   }
 
-  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetInput);
-  const escapedTab = /[^a-zA-Z0-9_]/.test(sheetTitle)
-    ? `'${sheetTitle.replace(/'/g, "''")}'`
-    : sheetTitle;
-
-  // Read existing sheet values (Columns A through K) to inspect headers and find the exact next row
-  const getRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      spreadsheetId
-    )}/values/${encodeURIComponent(`${escapedTab}!A1:K5000`)}`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-    }
-  );
-
-  if (getRes.status === 401) {
-    cachedAccessToken = null;
-    throw new Error('AUTH_REQUIRED');
-  }
-
-  if (!getRes.ok) {
-    const err = await getRes.json().catch(() => ({}));
+  if (dataTab.title.trim().toUpperCase() !== DATA_TAB_TITLE) {
     throw new Error(
-      err?.error?.message || 'Failed to read existing Google Sheet rows.'
+      `Pushes must go to the "${DATA_TAB_TITLE}" tab; the Daily tab fills itself from it.`
     );
   }
 
-  const getJson = await getRes.json();
-  const rows: string[][] = getJson.values || [];
+  const processingDate = normalizeProcessingDate(data.processingDate);
+  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetInput);
+  const escapedTab = `'${dataTab.title.replace(/'/g, "''")}'`;
+  const baseUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}`;
 
-  const firstRowText = (rows[0] || []).join(' ').toLowerCase();
-  const isDataTabSchema =
-    writeMode === 'data_table' ||
-    sheetTitle.trim().toUpperCase() === 'DATA' ||
-    firstRowText.includes('processing_date') ||
-    firstRowText.includes('group_name') ||
-    firstRowText.includes('tour_ids');
+  // Read the whole A:K table (no row cap) to find the last used row and existing dates.
+  const getRes = await fetch(
+    `${baseUrl}/values/${encodeURIComponent(
+      `${escapedTab}!A:K`
+    )}?valueRenderOption=UNFORMATTED_VALUE`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!getRes.ok) {
+    throw await sheetsApiError(getRes, 'Failed to read the DATA tab.');
+  }
+  const rows: unknown[][] = (await getRes.json()).values || [];
 
-  // --- MODE 1: Flat Database Table ("DATA" Tab: Columns A–K, with Col K = Out Timing for Departures) ---
-  if (isDataTabSchema && writeMode !== 'update_tab' && writeMode !== 'append_block') {
-    const conventions = detectDataTabConventions(rows);
-
-    const newRows: any[][] = [];
-
-    // If the sheet is completely empty, write the 11-column header row first (A–K)
-    if (rows.length === 0) {
-      newRows.push([
-        'Processing_Date',
-        'Type',
-        'Group_Name',
-        'Pax',
-        'Route',
-        'Flight',
-        'Time',
-        'Vehicle',
-        'Tags',
-        'Tour_IDs',
-        'Out Timing',
-      ]);
-    }
-
-    // 1. Arrivals rows (Col K is empty — Out Timing only applies to Departures)
-    (data.arrivals || []).forEach((r) => {
-      newRows.push([
-        data.processingDate,
-        conventions.arrivalType,
-        r.tourId || '',
-        Number(r.pax) || 0,
-        r.route || '',
-        r.flight || '',
-        r.time || '',
-        '',
-        r.tags || '',
-        r.tourCodes || '',
-        '',
-      ]);
-    });
-
-    // 2. Departures rows (Col K = Out Timing: 7h before flight time for BA, 6h before for NA)
-    (data.departures || []).forEach((r) => {
-      const outTiming =
-        (r.outTime && r.outTime.trim()) || calculateOutTime(r.time, r.route);
-      newRows.push([
-        data.processingDate,
-        conventions.departureType,
-        r.tourId || '',
-        Number(r.pax) || 0,
-        r.route || '',
-        r.flight || '',
-        r.time || '',
-        '',
-        r.tags || '',
-        r.tourCodes || '',
-        outTiming || '',
-      ]);
-    });
-
-    // 3. Subvenue rows (Karbala -> Najaf and Najaf -> Karbala; Col K is empty)
-    newRows.push([
-      data.processingDate,
-      conventions.subvenueK2NTemplate.type,
-      conventions.subvenueK2NTemplate.groupName,
-      Number(data.subvenue?.karbalaToNajaf) || 0,
-      conventions.subvenueK2NTemplate.route,
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-    ]);
-
-    newRows.push([
-      data.processingDate,
-      conventions.subvenueN2KTemplate.type,
-      conventions.subvenueN2KTemplate.groupName,
-      Number(data.subvenue?.najafToKarbala) || 0,
-      conventions.subvenueN2KTemplate.route,
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-    ]);
-
-    // Find the last non-empty row in A..K so we write directly into the first blank row
-    let lastFilledRowIdx = -1;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const rowCells = rows[i] || [];
-      const hasContent = rowCells.some(
-        (cell) => cell !== undefined && String(cell).trim() !== ''
-      );
-      if (hasContent) {
-        lastFilledRowIdx = i;
-        break;
-      }
-    }
-
-    const startRow1Based = lastFilledRowIdx + 2; // 1-based row right after lastFilledRowIdx
-    const endRow1Based = startRow1Based + newRows.length - 1;
-    const targetRange = `${escapedTab}!A${startRow1Based}:K${endRow1Based}`;
-
-    const putRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-        spreadsheetId
-      )}/values/${encodeURIComponent(targetRange)}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          range: targetRange,
-          majorDimension: 'ROWS',
-          values: newRows,
-        }),
-      }
-    );
-
-    if (!putRes.ok) {
-      const err = await putRes.json().catch(() => ({}));
-      throw new Error(
-        err?.error?.message || 'Failed to write rows to the DATA tab.'
-      );
-    }
-
-    return {
-      updatedRange: `${sheetTitle}!A${startRow1Based}:K${endRow1Based}`,
-      mode: 'data_table_append',
-      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${sheetId}`,
-      spreadsheetTitle,
-      sheetTabTitle: sheetTitle,
-      rowsWritten: newRows.length,
-    };
+  const existingForDate = rows
+    .slice(1)
+    .filter((r) => dataCellToDateKey(r?.[0]) === processingDate).length;
+  if (existingForDate > 0 && !options.allowDuplicateDate) {
+    throw new DuplicateDateError(processingDate, existingForDate);
   }
 
-  // --- MODE 2: Visual Barnamaj Tab ("Daily" / "Template" with استلام, مغادرة, SUBVENUE) ---
-  let istilamRowIdx = -1;
-  let mughadaraRowIdx = -1;
-  let subvenueRowIdx = -1;
+  const newRows: (string | number)[][] = [];
+  if (rows.length === 0) {
+    newRows.push([
+      'Processing_Date',
+      'Type',
+      'Group_Name',
+      'Pax',
+      'Route',
+      'Flight',
+      'Time',
+      'Vehicle',
+      'Tags',
+      'Tour_IDs',
+      'Out Timing',
+    ]);
+  }
 
+  // Type / route labels must match the Daily tab formulas exactly.
+  (data.arrivals || []).forEach((r) => {
+    newRows.push([
+      processingDate,
+      'Arrival',
+      r.tourId || '',
+      Number(r.pax) || 0,
+      r.route || '',
+      r.flight || '',
+      r.time || '',
+      '',
+      r.tags || '',
+      r.tourCodes || '',
+      '',
+    ]);
+  });
+
+  (data.departures || []).forEach((r) => {
+    const outTiming =
+      (r.outTime && r.outTime.trim()) || calculateOutTime(r.time, r.route);
+    newRows.push([
+      processingDate,
+      'Departure',
+      r.tourId || '',
+      Number(r.pax) || 0,
+      r.route || '',
+      r.flight || '',
+      r.time || '',
+      '',
+      r.tags || '',
+      r.tourCodes || '',
+      outTiming || '',
+    ]);
+  });
+
+  newRows.push([
+    processingDate,
+    'Subvenue',
+    'Karbala to Najaf',
+    Number(data.subvenue?.karbalaToNajaf) || 0,
+    'Karbala to Najaf',
+    '', '', '', '', '', '',
+  ]);
+  newRows.push([
+    processingDate,
+    'Subvenue',
+    'Najaf to Karbala',
+    Number(data.subvenue?.najafToKarbala) || 0,
+    'Najaf to Karbala',
+    '', '', '', '', '', '',
+  ]);
+
+  // Anchor the append on the last non-empty row so new rows land directly below it
+  // (blank gaps higher up are left alone). INSERT_ROWS grows the grid if needed.
+  let lastFilledRowIdx = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
-    const rowText = (rows[i] || []).join(' ');
-    if (subvenueRowIdx === -1 && /\bSUBVENUE\b/i.test(rowText)) {
-      subvenueRowIdx = i;
-    } else if (
-      subvenueRowIdx !== -1 &&
-      mughadaraRowIdx === -1 &&
-      rowText.includes('مغادرة')
-    ) {
-      mughadaraRowIdx = i;
-    } else if (
-      mughadaraRowIdx !== -1 &&
-      istilamRowIdx === -1 &&
-      rowText.includes('استلام')
-    ) {
-      istilamRowIdx = i;
+    if ((rows[i] || []).some((c) => c !== undefined && String(c).trim() !== '')) {
+      lastFilledRowIdx = i;
       break;
     }
   }
+  const anchorRow = Math.max(1, lastFilledRowIdx + 1);
+  const anchorRange = `${escapedTab}!A${anchorRow}:K${anchorRow}`;
 
-  const hasTemplateStructure =
-    istilamRowIdx !== -1 && mughadaraRowIdx !== -1 && subvenueRowIdx !== -1;
-
-  if (hasTemplateStructure && writeMode !== 'append_block') {
-    const origSubvenueRowIdx = subvenueRowIdx;
-    const arrHeaderRowIdx = istilamRowIdx + 1;
-    const arrStartRowIdx = arrHeaderRowIdx + 1;
-    const availableArrSlots = Math.max(0, mughadaraRowIdx - 1 - arrStartRowIdx);
-    const neededArrRows = Math.max(1, data.arrivals.length);
-    const extraArrRowsToInsert = Math.max(0, neededArrRows - availableArrSlots);
-
-    if (extraArrRowsToInsert > 0) {
-      await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-          spreadsheetId
-        )}:batchUpdate`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            requests: [
-              {
-                insertDimension: {
-                  range: {
-                    sheetId,
-                    dimension: 'ROWS',
-                    startIndex: mughadaraRowIdx - 1,
-                    endIndex: mughadaraRowIdx - 1 + extraArrRowsToInsert,
-                  },
-                  inheritFromBefore: true,
-                },
-              },
-            ],
-          }),
-        }
-      );
-      mughadaraRowIdx += extraArrRowsToInsert;
-      subvenueRowIdx += extraArrRowsToInsert;
-    }
-
-    const depHeaderRowIdx = mughadaraRowIdx + 1;
-    const depStartRowIdx = depHeaderRowIdx + 1;
-    const availableDepSlots = Math.max(0, subvenueRowIdx - 1 - depStartRowIdx);
-    const neededDepRows = Math.max(1, data.departures.length);
-    const extraDepRowsToInsert = Math.max(0, neededDepRows - availableDepSlots);
-
-    if (extraDepRowsToInsert > 0) {
-      await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-          spreadsheetId
-        )}:batchUpdate`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            requests: [
-              {
-                insertDimension: {
-                  range: {
-                    sheetId,
-                    dimension: 'ROWS',
-                    startIndex: subvenueRowIdx - 1,
-                    endIndex: subvenueRowIdx - 1 + extraDepRowsToInsert,
-                  },
-                  inheritFromBefore: true,
-                },
-              },
-            ],
-          }),
-        }
-      );
-      subvenueRowIdx += extraDepRowsToInsert;
-    }
-
-    const foundIstilamCol = (rows[istilamRowIdx] || []).findIndex(
-      (c) => c && c.includes('استلام')
-    );
-    const istilamColLetter = String.fromCharCode(
-      65 + (foundIstilamCol >= 0 ? foundIstilamCol : 1)
-    );
-
-    const subvenueHeaderCells = rows[origSubvenueRowIdx] || [];
-    const subRow1 = rows[origSubvenueRowIdx + 1] || [];
-    const subRow2 = rows[origSubvenueRowIdx + 2] || [];
-
-    let subvenueValColIdx = subRow1.findIndex(
-      (c) => c !== undefined && String(c).trim() !== ''
-    );
-    if (subvenueValColIdx === -1) {
-      subvenueValColIdx = subRow2.findIndex(
-        (c) => c !== undefined && String(c).trim() !== ''
-      );
-    }
-    if (subvenueValColIdx === -1) {
-      const headerCol = subvenueHeaderCells.findIndex((c) =>
-        /\bSUBVENUE\b/i.test(String(c || ''))
-      );
-      subvenueValColIdx = headerCol > 0 ? headerCol : 4;
-    }
-    const subvenueColLetter = String.fromCharCode(65 + subvenueValColIdx);
-
-    const valueUpdates: { range: string; values: any[][] }[] = [];
-
-    valueUpdates.push({
-      range: `${escapedTab}!${istilamColLetter}${istilamRowIdx + 1}`,
-      values: [[`استلام ${data.processingDate}`]],
-    });
-
-    const totalArrWriteRows = Math.max(availableArrSlots, data.arrivals.length, 1);
-    const arrLeft: any[][] = [];
-    const arrTime: any[][] = [];
-
-    for (let i = 0; i < totalArrWriteRows; i++) {
-      const r = data.arrivals[i];
-      if (r) {
-        arrLeft.push([r.tourCodes, r.tourId, r.pax, r.route, r.flight]);
-        arrTime.push([r.time]);
-      } else {
-        arrLeft.push(['', '', '', '', '']);
-        arrTime.push(['']);
-      }
-    }
-
-    valueUpdates.push({
-      range: `${escapedTab}!A${arrStartRowIdx + 1}:E${
-        arrStartRowIdx + totalArrWriteRows
-      }`,
-      values: arrLeft,
-    });
-    valueUpdates.push({
-      range: `${escapedTab}!G${arrStartRowIdx + 1}:G${
-        arrStartRowIdx + totalArrWriteRows
-      }`,
-      values: arrTime,
-    });
-
-    const totalDepWriteRows = Math.max(
-      availableDepSlots,
-      data.departures.length,
-      1
-    );
-    const depLeft: any[][] = [];
-    const depTime: any[][] = [];
-
-    for (let i = 0; i < totalDepWriteRows; i++) {
-      const r = data.departures[i];
-      if (r) {
-        depLeft.push([r.tourCodes, r.tourId, r.pax, r.route, r.flight]);
-        depTime.push([r.time]);
-      } else {
-        depLeft.push(['', '', '', '', '']);
-        depTime.push(['']);
-      }
-    }
-
-    valueUpdates.push({
-      range: `${escapedTab}!A${depStartRowIdx + 1}:E${
-        depStartRowIdx + totalDepWriteRows
-      }`,
-      values: depLeft,
-    });
-    valueUpdates.push({
-      range: `${escapedTab}!G${depStartRowIdx + 1}:G${
-        depStartRowIdx + totalDepWriteRows
-      }`,
-      values: depTime,
-    });
-
-    valueUpdates.push({
-      range: `${escapedTab}!${subvenueColLetter}${
-        subvenueRowIdx + 2
-      }:${subvenueColLetter}${subvenueRowIdx + 3}`,
-      values: [[data.subvenue.karbalaToNajaf], [data.subvenue.najafToKarbala]],
-    });
-
-    const batchValuesRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-        spreadsheetId
-      )}/values:batchUpdate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: valueUpdates,
-        }),
-      }
-    );
-
-    if (!batchValuesRes.ok) {
-      const err = await batchValuesRes.json().catch(() => ({}));
-      throw new Error(
-        err?.error?.message || 'Failed to update Google Sheet cells.'
-      );
-    }
-
-    return {
-      updatedRange: `${sheetTitle}!A${istilamRowIdx + 1}:J${subvenueRowIdx + 3}`,
-      mode: 'updated_existing',
-      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${sheetId}`,
-      spreadsheetTitle,
-      sheetTabTitle: sheetTitle,
-      rowsWritten: data.arrivals.length + data.departures.length + 2,
-    };
-  }
-
-  // Fallback: Append a formatted visual Barnamaj block
-  const startRowIndex = rows.length === 0 ? 0 : rows.length + 1;
-  const startRow1Based = startRowIndex + 1;
-
-  const blockRows: any[][] = [];
-  blockRows.push([
-    '',
-    `استلام ${data.processingDate}`,
-    '',
-    '',
-    '',
-    '',
-    '',
-    '',
-    '',
-    '',
-  ]);
-  blockRows.push([
-    'Tour ID',
-    'GROUP',
-    'PAX',
-    'ROUTE',
-    'FLIGHT',
-    'VEHICLE',
-    'TIME',
-    'QTY',
-    'ACCOMODATION',
-    'TAGS',
-  ]);
-
-  if (data.arrivals.length > 0) {
-    data.arrivals.forEach((r) => {
-      blockRows.push([
-        r.tourCodes,
-        r.tourId,
-        r.pax,
-        r.route,
-        r.flight,
-        '',
-        r.time,
-        '',
-        '',
-        '',
-      ]);
-    });
-  } else {
-    blockRows.push(['', '', '', '', '', '', '', '', '', '']);
-  }
-
-  blockRows.push(['', '', '', '', '', '', '', '', '', '']);
-  blockRows.push(['', 'مغادرة', '', '', '', '', '', '', '', '']);
-  blockRows.push([
-    'Tour ID',
-    'GROUP',
-    'PAX',
-    'ROUTE',
-    'FLIGHT',
-    'VEHICLE',
-    'TIME',
-    'PICKUP TIME(Only for Departures)',
-    'QTY',
-    'ACCOMODATION',
-  ]);
-
-  if (data.departures.length > 0) {
-    data.departures.forEach((r) => {
-      const outTiming =
-        (r.outTime && r.outTime.trim()) || calculateOutTime(r.time, r.route);
-      blockRows.push([
-        r.tourCodes,
-        r.tourId,
-        r.pax,
-        r.route,
-        r.flight,
-        '',
-        r.time,
-        outTiming || '',
-        '',
-        '',
-      ]);
-    });
-  } else {
-    blockRows.push(['', '', '', '', '', '', '', '', '', '']);
-  }
-
-  blockRows.push(['', '', '', '', '', '', '', '', '', '']);
-  blockRows.push(['', '', '', '', 'SUBVENUE', '', '', '', '', '']);
-  blockRows.push([
-    '',
-    '',
-    '',
-    '',
-    data.subvenue.karbalaToNajaf,
-    '',
-    '',
-    '',
-    '',
-    '',
-  ]);
-  blockRows.push([
-    '',
-    '',
-    '',
-    '',
-    data.subvenue.najafToKarbala,
-    '',
-    '',
-    '',
-    '',
-    '',
-  ]);
-
-  const endRow1Based = startRow1Based + blockRows.length - 1;
-  const targetRange = `${escapedTab}!A${startRow1Based}:J${endRow1Based}`;
-
-  const putRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      spreadsheetId
-    )}/values/${encodeURIComponent(targetRange)}?valueInputOption=USER_ENTERED`,
+  const appendRes = await fetch(
+    `${baseUrl}/values/${encodeURIComponent(
+      anchorRange
+    )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
     {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        range: targetRange,
-        majorDimension: 'ROWS',
-        values: blockRows,
-      }),
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify({ majorDimension: 'ROWS', values: newRows }),
     }
   );
-
-  if (!putRes.ok) {
-    const err = await putRes.json().catch(() => ({}));
-    throw new Error(
-      err?.error?.message || 'Failed to write Barnamaj block to Google Sheet.'
-    );
+  if (!appendRes.ok) {
+    throw await sheetsApiError(appendRes, 'Failed to write rows to the DATA tab.');
   }
+  const appendJson = await appendRes.json();
+  const updatedRange: string =
+    appendJson?.updates?.updatedRange || `${dataTab.title}!A?:K?`;
 
   return {
-    updatedRange: targetRange,
-    mode: 'appended_block',
-    spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${sheetId}`,
+    updatedRange,
+    mode: 'data_table_append',
+    spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${dataTab.sheetId}`,
     spreadsheetTitle,
-    sheetTabTitle: sheetTitle,
-    rowsWritten: blockRows.length,
+    sheetTabTitle: dataTab.title,
+    rowsWritten: appendJson?.updates?.updatedRows ?? newRows.length,
   };
 };

@@ -10,6 +10,8 @@ import {
   logout,
   fetchSpreadsheetMetadata,
   pushBarnamajToSheet,
+  findDataTab,
+  DuplicateDateError,
   SpreadsheetMetadata,
   SyncResult,
 } from './services/googleSheetsService';
@@ -37,7 +39,6 @@ const App: React.FC = () => {
     }
   });
   const [sheetMeta, setSheetMeta] = useState<SpreadsheetMetadata | null>(null);
-  const [selectedSheetTab, setSelectedSheetTab] = useState<string>('');
   const [isLoadingSheetMeta, setIsLoadingSheetMeta] = useState<boolean>(false);
   const [sheetMetaError, setSheetMetaError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
@@ -78,14 +79,10 @@ const App: React.FC = () => {
     try {
       const meta = await fetchSpreadsheetMetadata(targetUrl);
       setSheetMeta(meta);
-      if (meta.sheets.length > 0) {
-        const stillExists = meta.sheets.some((s) => s.title === selectedSheetTab);
-        if (!stillExists) {
-          const dataTab = meta.sheets.find(
-            (s) => s.title.trim().toUpperCase() === 'DATA'
-          );
-          setSelectedSheetTab(dataTab ? dataTab.title : meta.sheets[0].title);
-        }
+      if (!findDataTab(meta.sheets)) {
+        setSheetMetaError(
+          `"${meta.title}" has no DATA tab. Pushes are written to the DATA tab, which the Daily tab reads from.`
+        );
       }
     } catch (err: any) {
       if (err?.message === 'AUTH_REQUIRED') {
@@ -164,29 +161,42 @@ const App: React.FC = () => {
     }
   };
 
-  const handleConfirmPushToSheet = async (
-    sheetInput: string,
-    spreadsheetTitle: string,
-    sheetTabTitle: string,
-    sheetId: number,
-    writeMode: 'auto' | 'data_table' | 'update_tab' | 'append_block'
-  ) => {
-    if (!transformedData) return;
+  const handleConfirmPushToSheet = async (allowDuplicateDate = false) => {
+    if (!transformedData || !sheetMeta) return;
+    const dataTab = findDataTab(sheetMeta.sheets);
+    if (!dataTab) {
+      setError(
+        `"${sheetMeta.title}" has no DATA tab. Pushes are written to the DATA tab, which the Daily tab reads from.`
+      );
+      return;
+    }
 
     setError(null);
     setAppState(AppState.SENDING);
     try {
       const result = await pushBarnamajToSheet(
-        sheetInput,
-        spreadsheetTitle,
-        sheetTabTitle,
-        sheetId,
+        sheetUrlInput,
+        sheetMeta.title,
+        dataTab,
         transformedData,
-        writeMode
+        { allowDuplicateDate }
       );
       setSyncResult(result);
       setAppState(AppState.SUCCESS);
     } catch (err: any) {
+      if (err instanceof DuplicateDateError) {
+        const pushAnyway = window.confirm(
+          `${err.message}\n\nPushing again will add a second copy of these rows, ` +
+            `so the Daily tab will show them twice and the subvenue totals will be doubled.\n\n` +
+            `Press OK to push anyway, or Cancel to stop.`
+        );
+        if (pushAnyway) {
+          await handleConfirmPushToSheet(true);
+        } else {
+          setAppState(AppState.REVIEW);
+        }
+        return;
+      }
       console.error('Error pushing to Google Sheet:', err);
       if (err?.message === 'AUTH_REQUIRED') {
         setNeedsAuth(true);
@@ -279,7 +289,7 @@ const App: React.FC = () => {
         {isReview && transformedData && (
           <DataReview
             data={transformedData}
-            onConfirmPush={handleConfirmPushToSheet}
+            onConfirmPush={() => handleConfirmPushToSheet()}
             onBack={handleBackToInput}
             onUpdate={setTransformedData}
             isSending={appState === AppState.SENDING}
@@ -291,8 +301,6 @@ const App: React.FC = () => {
             sheetUrlInput={sheetUrlInput}
             onSheetUrlChange={handleSheetUrlChange}
             sheetMeta={sheetMeta}
-            selectedSheetTab={selectedSheetTab}
-            onSelectSheetTab={setSelectedSheetTab}
             isLoadingSheetMeta={isLoadingSheetMeta}
             sheetMetaError={sheetMetaError}
             onLoadSheetMeta={() => handleLoadSheetMeta()}
